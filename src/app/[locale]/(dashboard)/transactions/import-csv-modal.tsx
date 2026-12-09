@@ -11,6 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { importTransactions } from '@/app/actions/transactions'
 import { downloadTransactionTemplateCsv, parseSplits, TransactionSplitInput } from '@/lib/csv-template'
+import { useInvalidateData } from '@/hooks/use-finance-queries'
 import { useRouter } from 'next/navigation'
 
 type ImportStep = 'setup' | 'mapping' | 'preview' | 'importing' | 'completed'
@@ -18,6 +19,7 @@ type InputMethod = 'file' | 'text'
 
 interface ImportResultSummary {
   added: number;
+  updated: number;
   ignored: number;
   total: number;
 }
@@ -70,6 +72,7 @@ export function ImportCsvModal({
   })
   
   const router = useRouter()
+  const { invalidateAll } = useInvalidateData()
 
   function resetState() {
     setStep('setup')
@@ -304,11 +307,13 @@ export function ImportCsvModal({
       setStep('preview')
     } else {
       const added = res.count ?? 0
+      const updated = res.updatedCount ?? 0
       const total = res.total ?? previewData.length
-      const ignored = res.ignoredCount ?? (total - added)
+      const ignored = res.ignoredCount ?? Math.max(0, total - added - updated)
 
-      setImportResult({ added, ignored, total })
+      setImportResult({ added, updated, ignored, total })
       setStep('completed')
+      invalidateAll()
       router.refresh()
     }
   }
@@ -679,10 +684,13 @@ export function ImportCsvModal({
             <div className="space-y-1">
               <DialogTitle className="text-xl">Importação concluída!</DialogTitle>
               <DialogDescription className="text-base text-foreground font-medium pt-2">
-                Importação concluída: {importResult.added} {importResult.added === 1 ? 'novo lançamento adicionado' : 'novos lançamentos adicionados'}
+                {importResult.added} {importResult.added === 1 ? 'novo lançamento adicionado' : 'novos lançamentos adicionados'}
+                {importResult.updated > 0
+                  ? `, ${importResult.updated} ${importResult.updated === 1 ? 'lançamento existente unificado' : 'lançamentos existentes unificados'}`
+                  : ''}
                 {importResult.ignored > 0
-                  ? ` (${importResult.ignored} ${importResult.ignored === 1 ? 'duplicado ignorado' : 'duplicados ignorados'} com segurança).`
-                  : ' (duplicados ignorados com segurança).'}
+                  ? ` e ${importResult.ignored} ${importResult.ignored === 1 ? 'duplicado ignorado' : 'duplicados ignorados'} com segurança.`
+                  : '.'}
               </DialogDescription>
               <p className="text-xs text-muted-foreground pt-1">
                 Total analisado: {importResult.total} linha(s) de lançamento.

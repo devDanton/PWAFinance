@@ -18,6 +18,7 @@ import { SubmitButton } from '@/components/ui/submit-button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 
 import { ImportCsvModal } from './import-csv-modal'
+import { DedupTransactionsModal } from './dedup-transactions-modal'
 import { BulkActionsBar } from './bulk-actions-bar'
 import { downloadTransactionTemplateCsv } from '@/lib/csv-template'
 import { SplitTransactionModal, TransactionToSplit } from './split-transaction-modal'
@@ -848,6 +849,7 @@ export function TransactionList({
         </Button>
         
         <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+          <DedupTransactionsModal workspaces={workspaces} />
           <ImportCsvModal workspaces={workspaces} cards={cards} />
 
           <Dialog open={open} onOpenChange={(val) => { setOpen(val); if (!val) { setEditingTx(null); setIsCloning(false); } }}>

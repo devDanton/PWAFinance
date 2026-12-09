@@ -4,6 +4,15 @@ import { createClient } from '@/lib/supabase/server'
 import { revalidatePath } from 'next/cache'
 
 import { addMonths } from 'date-fns'
+import {
+  buildReconciliationPlan,
+  computeCandidateDateWindow,
+  findDuplicateTransactionGroups,
+  type DuplicateGroup,
+  type DuplicateScanRecord,
+  type ExistingTransactionCandidate,
+  type IncomingTransactionRow,
+} from '@/lib/transaction-dedup'
 
 export async function createTransaction(formData: FormData) {
   const supabase = await createClient()
@@ -346,11 +355,9 @@ export async function importTransactions(payload: {
     }
   }
 
-  // Format transactions for insertion with occurrence_index to distinguish
-  // legitimately identical transactions (e.g. multiple refunds/same-day identical expenses)
-  const occurrenceTracker: Record<string, number> = {};
-
-  const transactionsToInsert = transactions.map(t => {
+  // Format incoming transactions and reconcile against existing entries in the same billing cycles
+  // to avoid duplicates when projected installments or weekend-shifted due dates differ from closed invoices
+  const incomingRows: IncomingTransactionRow[] = transactions.map((t, idx) => {
     let category_id = null;
     if (t.category_name) {
       category_id = categoryMap[t.category_name.trim().toLowerCase()] || null;
@@ -370,97 +377,223 @@ export async function importTransactions(payload: {
     }
 
     const dueDate = t.due_date || t.date;
-    const groupKey = `${workspace_id}|${tx_card_id || 'none'}|${dueDate}|${t.date}|${t.description.trim()}|${t.amount}`;
-    const nextOccurrence = (occurrenceTracker[groupKey] || 0) + 1;
-    occurrenceTracker[groupKey] = nextOccurrence;
 
     return {
+      originalIndex: idx,
       workspace_id,
       created_by: user.id,
       type: t.type,
-      amount: t.amount,
+      amount: Number(t.amount.toFixed(2)),
       date: t.date,
       due_date: dueDate,
-      description: t.description,
+      description: t.description.trim(),
       category_id,
       payer_id,
       credit_card_id: tx_card_id,
       installments: 1,
       is_paid: t.is_paid !== undefined ? t.is_paid : true,
-      occurrence_index: nextOccurrence,
     };
   });
 
-  const { data: insertedTxs, error } = await supabase
-    .from('transactions')
-    .upsert(transactionsToInsert, {
-      onConflict: 'workspace_id, credit_card_id, due_date, date, description, amount, occurrence_index',
-      ignoreDuplicates: true
-    })
-    .select('id, workspace_id, credit_card_id, due_date, date, description, amount, occurrence_index');
+  // Fetch existing candidate transactions within the padded billing date window
+  const dateWindow = computeCandidateDateWindow(incomingRows.map(r => r.due_date));
+  const existingCandidates: ExistingTransactionCandidate[] = [];
 
-  if (error) {
-    console.error('Erro ao importar despesas/transações:', error);
-    return { error: error.message };
+  if (dateWindow) {
+    const pageSize = 1000;
+    let offset = 0;
+
+    while (true) {
+      const { data: page, error: fetchError } = await supabase
+        .from('transactions')
+        .select('id, workspace_id, credit_card_id, due_date, date, description, amount, type, category_id, payer_id, is_paid, occurrence_index')
+        .eq('workspace_id', workspace_id)
+        .or(
+          `and(due_date.gte.${dateWindow.start},due_date.lte.${dateWindow.end}),and(due_date.is.null,date.gte.${dateWindow.start},date.lte.${dateWindow.end})`
+        )
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+        .range(offset, offset + pageSize - 1);
+
+      if (fetchError) {
+        console.error('Erro ao buscar transações existentes para conciliação:', fetchError);
+        return { error: 'Erro ao verificar duplicatas existentes: ' + fetchError.message };
+      }
+
+      if (!page || page.length === 0) break;
+      existingCandidates.push(...(page as ExistingTransactionCandidate[]));
+      if (page.length < pageSize) break;
+      offset += pageSize;
+    }
   }
 
-  const insertedCount = insertedTxs ? insertedTxs.length : 0;
-  const ignoredCount = transactionsToInsert.length - insertedCount;
+  const plan = buildReconciliationPlan(incomingRows, existingCandidates);
 
-  // If there are splits, insert them into transaction_splits for inserted transactions
-  if (insertedTxs && insertedTxs.length > 0) {
-    const splitsToInsert: Array<{
-      transaction_id: string;
-      payer_id: string;
-      amount: number;
-      is_paid: boolean;
-    }> = [];
+  // Reconcile/update previously projected or weekend-shifted entries in-place
+  let updatedCount = 0;
+  const updatedIdByOriginalIndex = new Map<number, string>();
 
-    // Map inserted transaction to original transaction to match splits
-    transactions.forEach((t, idx) => {
-      if (t.splits && t.splits.length > 0) {
-        const itemToInsert = transactionsToInsert[idx];
-        const matchedInserted = insertedTxs.find(it => 
-          it.workspace_id === itemToInsert.workspace_id &&
-          (it.credit_card_id ?? null) === (itemToInsert.credit_card_id ?? null) &&
-          (it.due_date ?? null) === (itemToInsert.due_date ?? null) &&
-          it.date === itemToInsert.date &&
-          it.description === itemToInsert.description &&
-          Number(it.amount) === Number(itemToInsert.amount) &&
-          it.occurrence_index === itemToInsert.occurrence_index
-        );
+  const UPDATE_BATCH_SIZE = 10;
+  for (let i = 0; i < plan.toUpdate.length; i += UPDATE_BATCH_SIZE) {
+    const batch = plan.toUpdate.slice(i, i + UPDATE_BATCH_SIZE);
+    const results = await Promise.all(
+      batch.map(item =>
+        supabase
+          .from('transactions')
+          .update(item.updateData)
+          .eq('id', item.existingId)
+          .eq('workspace_id', workspace_id)
+          .select('id')
+          .single()
+      )
+    );
 
-        if (matchedInserted?.id) {
-          t.splits.forEach(s => {
-            const pId = payerMap[s.payer_name.trim().toLowerCase()];
-            if (pId) {
-              splitsToInsert.push({
-                transaction_id: matchedInserted.id,
-                payer_id: pId,
-                amount: s.amount,
-                is_paid: s.is_paid !== undefined ? s.is_paid : false,
-              });
-            }
-          });
-        }
+    for (let j = 0; j < results.length; j++) {
+      const res = results[j];
+      if (res.error) {
+        console.error('Erro ao conciliar transação existente:', res.error);
+        return { error: 'Erro ao unificar lançamentos existentes: ' + res.error.message };
+      }
+      updatedCount += 1;
+      updatedIdByOriginalIndex.set(batch[j].originalIndex, batch[j].existingId);
+    }
+  }
+
+  // Insert brand-new transactions (keeping DB unique constraint as final concurrency guard)
+  let insertedTxs: Array<{
+    id: string;
+    workspace_id: string;
+    credit_card_id: string | null;
+    due_date: string | null;
+    date: string;
+    description: string;
+    amount: number | string;
+    occurrence_index: number;
+  }> = [];
+
+  if (plan.toInsert.length > 0) {
+    const dbInsertPayload = plan.toInsert.map(item => ({
+      workspace_id: item.workspace_id,
+      created_by: item.created_by,
+      type: item.type,
+      amount: item.amount,
+      date: item.date,
+      due_date: item.due_date,
+      description: item.description,
+      category_id: item.category_id,
+      payer_id: item.payer_id,
+      credit_card_id: item.credit_card_id,
+      installments: item.installments,
+      is_paid: item.is_paid,
+      occurrence_index: item.occurrence_index,
+    }));
+
+    const { data, error } = await supabase
+      .from('transactions')
+      .upsert(dbInsertPayload, {
+        onConflict: 'workspace_id, credit_card_id, due_date, date, description, amount, occurrence_index',
+        ignoreDuplicates: true
+      })
+      .select('id, workspace_id, credit_card_id, due_date, date, description, amount, occurrence_index');
+
+    if (error) {
+      console.error('Erro ao importar despesas/transações:', error);
+      return { error: error.message };
+    }
+
+    insertedTxs = data || [];
+  }
+
+  const insertedCount = insertedTxs.length;
+  const ignoredCount = Math.max(0, incomingRows.length - insertedCount - updatedCount);
+
+  // If there are splits, insert them into transaction_splits for newly inserted transactions
+  // and for reconciled transactions that do not yet have splits
+  const splitsToInsert: Array<{
+    transaction_id: string;
+    payer_id: string;
+    amount: number;
+    is_paid: boolean;
+  }> = [];
+
+  if (insertedTxs.length > 0) {
+    plan.toInsert.forEach(itemToInsert => {
+      const t = transactions[itemToInsert.originalIndex];
+      if (!t?.splits || t.splits.length === 0) return;
+
+      const matchedInserted = insertedTxs.find(it =>
+        it.workspace_id === itemToInsert.workspace_id &&
+        (it.credit_card_id ?? null) === (itemToInsert.credit_card_id ?? null) &&
+        (it.due_date ?? null) === (itemToInsert.due_date ?? null) &&
+        it.date === itemToInsert.date &&
+        it.description === itemToInsert.description &&
+        Math.abs(Number(it.amount) - Number(itemToInsert.amount)) < 0.005 &&
+        it.occurrence_index === itemToInsert.occurrence_index
+      );
+
+      if (matchedInserted?.id) {
+        t.splits.forEach(s => {
+          const pId = payerMap[s.payer_name.trim().toLowerCase()];
+          if (pId) {
+            splitsToInsert.push({
+              transaction_id: matchedInserted.id,
+              payer_id: pId,
+              amount: s.amount,
+              is_paid: s.is_paid !== undefined ? s.is_paid : false,
+            });
+          }
+        });
       }
     });
+  }
 
-    if (splitsToInsert.length > 0) {
-      const { error: splitError } = await supabase
-        .from('transaction_splits')
-        .insert(splitsToInsert);
-      if (splitError) {
-        console.warn('Erro ao inserir splits (verifique se a tabela transaction_splits foi criada):', splitError.message);
-      }
+  const updatedIdsWithIncomingSplits: Array<{ transactionId: string; splits: TransactionSplitInput[] }> = [];
+  updatedIdByOriginalIndex.forEach((transactionId, originalIndex) => {
+    const t = transactions[originalIndex];
+    if (t?.splits && t.splits.length > 0) {
+      updatedIdsWithIncomingSplits.push({ transactionId, splits: t.splits });
+    }
+  });
+
+  if (updatedIdsWithIncomingSplits.length > 0) {
+    const { data: existingSplits } = await supabase
+      .from('transaction_splits')
+      .select('transaction_id')
+      .in('transaction_id', updatedIdsWithIncomingSplits.map(item => item.transactionId));
+
+    const existingSplitTxIds = new Set((existingSplits || []).map(s => s.transaction_id));
+
+    updatedIdsWithIncomingSplits.forEach(({ transactionId, splits }) => {
+      if (existingSplitTxIds.has(transactionId)) return;
+      splits.forEach(s => {
+        const pId = payerMap[s.payer_name.trim().toLowerCase()];
+        if (pId) {
+          splitsToInsert.push({
+            transaction_id: transactionId,
+            payer_id: pId,
+            amount: s.amount,
+            is_paid: s.is_paid !== undefined ? s.is_paid : false,
+          });
+        }
+      });
+    });
+  }
+
+  if (splitsToInsert.length > 0) {
+    const { error: splitError } = await supabase
+      .from('transaction_splits')
+      .insert(splitsToInsert);
+    if (splitError) {
+      console.warn('Erro ao inserir splits (verifique se a tabela transaction_splits foi criada):', splitError.message);
     }
   }
 
   revalidatePath('/', 'layout');
-  return { 
-    success: true, 
+  return {
+    success: true,
     count: insertedCount,
-    total: transactionsToInsert.length,
+    updatedCount,
+    total: incomingRows.length,
     ignoredCount
   };
 }
@@ -515,4 +648,131 @@ export async function bulkUpdateTransactions(ids: string[], data: {
 
   revalidatePath('/', 'layout');
   return { success: true };
+}
+
+export async function scanDuplicateTransactions(workspaceId: string): Promise<{
+  error?: string;
+  groups?: DuplicateGroup[];
+  scannedCount?: number;
+}> {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return { error: 'Não autenticado' };
+  if (!workspaceId) return { error: 'Workspace não informado' };
+
+  const pageSize = 1000;
+  let offset = 0;
+  const allRows: Array<{
+    id: string;
+    workspace_id: string;
+    credit_card_id: string | null;
+    due_date: string | null;
+    date: string;
+    description: string;
+    amount: number | string;
+    type: 'income' | 'expense';
+    is_paid: boolean | null;
+    created_at: string | null;
+    credit_cards: { name: string } | { name: string }[] | null;
+    categories: { name: string } | { name: string }[] | null;
+    payers: { name: string } | { name: string }[] | null;
+  }> = [];
+
+  while (true) {
+    const { data: page, error } = await supabase
+      .from('transactions')
+      .select('id, workspace_id, credit_card_id, due_date, date, description, amount, type, is_paid, created_at, credit_cards(name), categories(name), payers(name)')
+      .eq('workspace_id', workspaceId)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + pageSize - 1);
+
+    if (error) return { error: error.message };
+    if (!page || page.length === 0) break;
+
+    allRows.push(...(page as typeof allRows));
+    if (page.length < pageSize) break;
+    offset += pageSize;
+  }
+
+  const splitTxIds = new Set<string>();
+  const SPLIT_BATCH = 500;
+  for (let i = 0; i < allRows.length; i += SPLIT_BATCH) {
+    const batchIds = allRows.slice(i, i + SPLIT_BATCH).map(r => r.id);
+    const { data: splitsData } = await supabase
+      .from('transaction_splits')
+      .select('transaction_id')
+      .in('transaction_id', batchIds);
+
+    (splitsData || []).forEach(s => {
+      splitTxIds.add(s.transaction_id);
+    });
+  }
+
+  const extractName = (rel: { name: string } | { name: string }[] | null | undefined) => {
+    if (!rel) return null;
+    if (Array.isArray(rel)) return rel[0]?.name ?? null;
+    return rel.name ?? null;
+  };
+
+  const scanRecords: DuplicateScanRecord[] = allRows.map(row => ({
+    id: row.id,
+    workspace_id: row.workspace_id,
+    credit_card_id: row.credit_card_id,
+    due_date: row.due_date,
+    date: row.date,
+    description: row.description,
+    amount: row.amount,
+    type: row.type,
+    is_paid: row.is_paid,
+    created_at: row.created_at,
+    has_splits: splitTxIds.has(row.id),
+    card_name: extractName(row.credit_cards),
+    category_name: extractName(row.categories),
+    payer_name: extractName(row.payers),
+  }));
+
+  const groups = findDuplicateTransactionGroups(scanRecords);
+
+  return {
+    groups,
+    scannedCount: scanRecords.length,
+  };
+}
+
+export async function cleanupDuplicateTransactions(
+  workspaceId: string,
+  idsToDelete: string[]
+): Promise<{
+  error?: string;
+  success?: boolean;
+  deletedCount?: number;
+}> {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return { error: 'Não autenticado' };
+  if (!workspaceId) return { error: 'Workspace não informado' };
+  if (!idsToDelete || idsToDelete.length === 0) {
+    return { error: 'Nenhum lançamento selecionado para exclusão' };
+  }
+
+  const uniqueIds = Array.from(new Set(idsToDelete));
+  const DELETE_BATCH = 200;
+  let deletedCount = 0;
+
+  for (let i = 0; i < uniqueIds.length; i += DELETE_BATCH) {
+    const batch = uniqueIds.slice(i, i + DELETE_BATCH);
+    const { data, error } = await supabase
+      .from('transactions')
+      .delete()
+      .in('id', batch)
+      .eq('workspace_id', workspaceId)
+      .select('id');
+
+    if (error) return { error: error.message };
+    deletedCount += data?.length ?? 0;
+  }
+
+  revalidatePath('/', 'layout');
+  return { success: true, deletedCount };
 }
